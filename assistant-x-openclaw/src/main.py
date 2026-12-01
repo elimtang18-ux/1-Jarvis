@@ -1,0 +1,2185 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+语音助手程序 - 基于 sherpa-onnx
+语音唤醒 + 流式语音识别
+为 OpenClaw 联动预留接口
+"""
+
+import argparse
+import json
+import os
+import platform
+import random
+import sys
+import time
+import threading
+import queue
+import tempfile
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from pathlib import Path
+
+
+def _detect_best_provider() -> str:
+    """根据硬件平台自动选择最优 provider"""
+    if platform.system() != "Darwin":
+        return "cpu"
+    if platform.machine() == "arm64":
+        return "coreml"
+    return "mps"
+
+_assistant_instance = None
+PID_FILE = os.path.join(tempfile.gettempdir(), "voice_assistant.pid")
+API_PORT = 18790
+
+
+def _enforce_single_instance():
+    """Ensure only one voice assistant instance runs at a time."""
+    current_pid = os.getpid()
+    existing_pid = None
+
+    if os.path.exists(PID_FILE):
+        try:
+            with open(PID_FILE, "r") as f:
+                existing_pid = int(f.read().strip() or "0")
+            if existing_pid > 0:
+                try:
+                    os.kill(existing_pid, 0)
+                    print(f"[Main] 检测到旧实例 PID={existing_pid}，正在终止...")
+                    os.kill(existing_pid, 9)
+                except (OSError, ProcessLookupError):
+                    pass
+        except (ValueError, OSError):
+            pass
+
+    with open(PID_FILE, "w") as f:
+        f.write(str(current_pid))
+
+    import atexit
+    def _cleanup_pid():
+        try:
+            if os.path.exists(PID_FILE):
+                with open(PID_FILE, "r") as f:
+                    if int(f.read().strip() or "0") == current_pid:
+                        os.remove(PID_FILE)
+        except (ValueError, OSError):
+            pass
+    atexit.register(_cleanup_pid)
+
+
+class _ExitAPIHandler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        global _dnd_mode
+        if self.path == "/exit":
+            if _assistant_instance is not None:
+                threading.Thread(
+                    target=_assistant_instance.exit_standby, daemon=True
+                ).start()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"status": "ok"}).encode())
+            else:
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "assistant not ready"}).encode())
+        elif self.path == "/dnd":
+            _dnd_mode = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok", "dnd": True}).encode())
+        elif self.path == "/dnd/disable":
+            _dnd_mode = False
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok", "dnd": False}).encode())
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, format, *args):
+        pass
+
+
+def _start_api_server():
+    server = HTTPServer(("127.0.0.1", API_PORT), _ExitAPIHandler)
+    server.serve_forever()
+
+
+try:
+    import sounddevice as sd
+except ImportError:
+    print("请先安装 sounddevice：pip install sounddevice")
+    sys.exit(1)
+
+try:
+    import numpy as np
+except ImportError:
+    print("请先安装 numpy：pip install numpy")
+    sys.exit(1)
+
+try:
+    import sherpa_onnx
+except ImportError:
+    print("请先安装 sherpa-onnx：pip install sherpa-onnx")
+    sys.exit(1)
+
+from tts import (
+    text_to_speech_play,
+    is_tts_playing,
+    play_prebuilt_voice,
+    stop_tts,
+    set_tts,
+)
+from openclaw_bridge import get_bridge
+from assistants import (
+    AssistantManager,
+    AssistantInstance,
+    get_manager,
+)
+
+# ── assistants.json 配置加载 ─────────────────────────────────
+_PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_ASSISTANTS_CFG_PATH = os.path.join(_PROJECT_DIR, "assistants.json")
+
+# ── 声纹验证配置 ────────────────────────────────────────────
+_SPEAKER_MODEL_PATH = os.path.join(_PROJECT_DIR, "models", "3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx")
+_SPEAKER_DIR = os.path.join(_PROJECT_DIR, "data", "enrollment")
+_SPEAKER_FILE = os.path.join(_SPEAKER_DIR, "speakers.json")
+_SPEAKER_THRESHOLD = 0.4  # 声纹相似度阈值
+_SPEAKER_NOTIFY_PORT = 18792  # control_center TCP 通知端口
+
+_dnd_mode = False  # Do Not Disturb 模式，注册时不响应唤醒词
+
+
+def _notify_speaker_rejected():
+    """通知 control_center 声纹验证被拒绝"""
+    import socket
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(("127.0.0.1", _SPEAKER_NOTIFY_PORT))
+        sock.sendall(b"speaker_rejected\n")
+        sock.close()
+    except Exception:
+        pass
+
+
+def _set_dnd_mode(enabled: bool):
+    """设置勿扰模式"""
+    global _dnd_mode
+    _dnd_mode = enabled
+    print(f"[勿扰] 唤醒词监听{'已暂停' if _dnd_mode else '已恢复'}")
+
+
+def _check_speaker_model():
+    """检查声纹模型是否存在"""
+    return os.path.exists(_SPEAKER_MODEL_PATH)
+
+
+def _load_speakers():
+    """加载已注册的声纹列表"""
+    if os.path.exists(_SPEAKER_FILE):
+        with open(_SPEAKER_FILE, 'r') as f:
+            return json.load(f)
+    return []
+
+
+def _save_speakers(speakers):
+    """保存声纹列表到文件"""
+    with open(_SPEAKER_FILE, 'w') as f:
+        json.dump(speakers, f, indent=2)
+
+
+def _create_speaker_extractor():
+    """创建声纹提取器"""
+    if not _check_speaker_model():
+        return None
+    try:
+        config = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+            model=_SPEAKER_MODEL_PATH, num_threads=2
+        )
+        return sherpa_onnx.SpeakerEmbeddingExtractor(config)
+    except Exception as e:
+        print(f"[声纹] 初始化提取器失败: {e}")
+        return None
+
+
+def _create_speaker_manager(dim):
+    """创建声纹管理器"""
+    return sherpa_onnx.SpeakerEmbeddingManager(dim)
+
+
+def _extract_embedding(extractor, samples, sample_rate=16000):
+    """从音频样本中提取声纹嵌入"""
+    try:
+        # 检查样本是否有效
+        if not samples or len(samples) == 0:
+            print("[声纹] 提取嵌入失败: 样本为空")
+            return None
+        
+        # 确保样本是列表类型
+        if hasattr(samples, 'tolist'):
+            samples = samples.tolist()
+        elif not isinstance(samples, list):
+            samples = list(samples)
+        
+        stream = extractor.create_stream()
+        stream.accept_waveform(sample_rate=sample_rate, waveform=samples)
+        stream.input_finished()
+        
+        # 检查是否就绪
+        if not extractor.is_ready(stream):
+            print(f"[声纹调试] 提取嵌入失败: 流未就绪 (样本过短)，samples={len(samples)}")
+            return None
+
+        embedding = extractor.compute(stream)
+        embedding = np.array(embedding)
+        print(f"[声纹调试] 嵌入提取成功，shape: {embedding.shape}, 前5值: {embedding[:5].tolist()}")
+        return embedding
+    except Exception as e:
+        print(f"[声纹] 提取嵌入失败: {e}")
+        import traceback
+        traceback.print_exc()
+        return None
+
+
+def _verify_speaker(extractor, manager, samples, sample_rate=16000):
+    """验证说话人身份
+    
+    Returns:
+        (is_verified, speaker_name, score)
+    """
+    if extractor is None or manager is None:
+        return False, None, 0.0
+    
+    embedding = _extract_embedding(extractor, samples, sample_rate)
+    if embedding is None:
+        return False, None, 0.0
+    
+    # 搜索最匹配的声纹
+    try:
+        emb_list = embedding.tolist()
+        print(f"[声纹调试] 嵌入向量前5值: {emb_list[:5]}")
+        print(f"[声纹调试] 已注册声纹: {manager.all_speakers}")
+        result = manager.search(emb_list, _SPEAKER_THRESHOLD)
+        print(f"[声纹调试] search result: '{result}', threshold: {_SPEAKER_THRESHOLD}")
+        if result:
+            # 计算相似度分数
+            score = manager.score(result, emb_list)
+            print(f"[声纹调试] score for '{result}': {score}")
+            return True, result, score
+    except Exception as e:
+        print(f"[声纹] 验证失败: {e}")
+    
+    return False, None, 0.0
+
+
+def _load_all_assistant_configs() -> tuple[dict, list]:
+    """加载所有启用的 assistant 配置
+
+    Returns:
+        (default_config, list_of_all_enabled_configs)
+    """
+    with open(_ASSISTANTS_CFG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    default_id = cfg.get("default")
+    all_assistants = cfg.get("assistants", [])
+
+    # 过滤启用的 assistant
+    enabled_assistants = [a for a in all_assistants if a.get("enabled", True)]
+
+    if not enabled_assistants:
+        raise ValueError("assistants.json 中没有启用的 assistant")
+
+    # 找到默认配置
+    default_config = None
+    for a in enabled_assistants:
+        if a["id"] == default_id:
+            default_config = a
+            break
+
+    # 如果默认不在启用列表中，使用第一个启用的
+    if default_config is None:
+        default_config = enabled_assistants[0]
+
+    return default_config, enabled_assistants
+
+
+def _load_assistant_config(assistant_id: str = None) -> dict:
+    """从 assistants.json 加载指定 assistant 的配置，返回 dict（兼容旧代码）"""
+    with open(_ASSISTANTS_CFG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+    target_id = assistant_id or cfg.get("default")
+    for a in cfg.get("assistants", []):
+        if a["id"] == target_id:
+            return a
+    raise ValueError(f"assistants.json 中未找到 assistant: {target_id}")
+
+
+# _merge_keywords_files 函数已废弃
+# 唤醒词合并逻辑已移至 start.sh 脚本中
+# 程序直接使用 global.txt 文件
+
+
+# ── 运行时变量（由 _apply_assistant_config 填充） ────────────
+EXIT_KEYWORDS: set = set()
+INSTANT_EXIT_KEYWORDS: set = set()
+INSTANT_EXIT_FUZZY: tuple = ()
+RESTART_KEYWORDS: set = set()
+WAKE_LINES: list = []
+EXIT_LINES: list = []
+
+
+def _apply_assistant_config(cfg: dict):
+    """将 assistant 配置写入模块级变量"""
+    global EXIT_KEYWORDS, INSTANT_EXIT_KEYWORDS, INSTANT_EXIT_FUZZY
+    global RESTART_KEYWORDS
+    global WAKE_LINES, EXIT_LINES
+
+    EXIT_KEYWORDS = set(cfg.get("exit_keywords", []))
+    EXIT_KEYWORDS.update({"QUIT", "quit", "EXIT", "exit"})
+    INSTANT_EXIT_KEYWORDS = set(cfg.get("instant_exit_keywords", []))
+    INSTANT_EXIT_FUZZY = tuple(cfg.get("instant_exit_fuzzy", []))
+    RESTART_KEYWORDS = set(cfg.get("restart_keywords", []))
+    WAKE_LINES = list(cfg.get("wake_lines", []))
+    EXIT_LINES = list(cfg.get("exit_lines", []))
+
+
+def _is_instant_exit(text: str) -> bool:
+    return text in INSTANT_EXIT_KEYWORDS or any(kw in text for kw in INSTANT_EXIT_FUZZY)
+
+
+# ── 唤醒 / 退出随机话术 ──────────────────────────────────────
+
+
+def _random_wake_line() -> str:
+    return random.choice(WAKE_LINES)
+
+
+def _random_exit_line() -> str:
+    return random.choice(EXIT_LINES)
+
+
+def _clean_for_tts(text: str) -> str:
+    """清理文本，适合 TTS 朗读"""
+    import re
+
+    # 去掉 markdown 符号
+    text = re.sub(r"[*`#>\-]+", "", text)
+    # 去掉 emoji
+    text = re.sub(r"[\U0001f300-\U0001f9ff\u2600-\u26ff\u2700-\u27bf]", "", text)
+    # 合并多余空白和换行
+    text = re.sub(r"\s+", " ", text).strip()
+    # 截断过长文本（取前500字符，尽量在句号处截断）
+    if len(text) > 500:
+        cut = text[:500]
+        last_period = max(
+            cut.rfind("。"), cut.rfind("！"), cut.rfind("？"), cut.rfind(".")
+        )
+        if last_period > 100:
+            text = cut[: last_period + 1]
+        else:
+            text = cut + "。"
+    return text
+
+
+class VoiceAssistant:
+    def __init__(
+        self, args, default_cfg: dict, all_assistants: list, keyword_mapping: dict
+    ):
+        self.args = args
+        self.default_cfg = default_cfg
+        self.all_assistants = {a["id"]: a for a in all_assistants}
+        self.keyword_mapping = keyword_mapping  # keyword_text -> assistant_id
+
+        # 初始化 assistant manager
+        self.assistant_manager = get_manager()
+
+        # 注册所有启用的 assistant
+        for cfg in all_assistants:
+            assistant_id = cfg["id"]
+            self.assistant_manager.register(
+                assistant_id,
+                cfg,
+                sound_enabled=True,
+                hud_enabled=True,
+                notification_enabled=True,
+            )
+
+        # 切换到默认 assistant
+        self.current_cfg = default_cfg
+        self._switch_assistant(default_cfg["id"])
+
+        self.sample_rate = 16000
+        self.is_awake = False
+        self.continuous_mode = False
+        self.audio_queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.last_voice_time = time.time()
+        self.idle_timeout = 30
+        self.last_activity_time = time.time()
+        self._wake_audio_buffer = []  # 用于声纹验证的音频缓冲区
+        self._wake_buffer_max_samples = int(self.sample_rate * 3)  # 最多存3秒
+
+        # VAD 前置缓存（用于待机时轻量级语音检测）
+        self._vad_buffer = []
+        self._vad_buffer_max_seconds = 2
+        self._vad_buffer_max_samples = int(self.sample_rate * self._vad_buffer_max_seconds)
+
+        # 连续对话模式音频缓冲（用于声纹验证）
+        self._conv_audio_buffer = []
+        self._conv_buffer_max_seconds = 3
+        self._conv_buffer_max_samples = int(self.sample_rate * self._conv_buffer_max_seconds)
+        self._speaker_verified = False  # 标记唤醒者是否已通过声纹验证
+        self._speaker_embeddings = {}  # name -> embedding array，用于渐进更新
+        self._verified_speaker_name = None  # 当前验证通过的说话人
+
+        self._is_openclaw_busy = False
+        self._is_processing = False  # True: 从指令发出到TTS播报完毕的全流程
+        self._openclaw_request_active = threading.Event()
+        self._stop_openclaw_request = threading.Event()
+        self._ignore_next_result = False
+        self._suppress_recognition_until_tts_done = False
+        self._last_interrupt_time = 0  # 记录上次打断时间，用于防止误触发
+        self._last_wake_time = 0  # 记录上次唤醒时间，唤醒后保护期内跳过退出检测
+        self._keyword_stream_reset_event = (
+            threading.Event()
+        )  # 用于通知主循环重置 keyword_stream
+
+        self.keyword_spotter = self._create_keyword_spotter()
+        # 始终创建流式识别器（用于连续对话模式）
+        self.recognizer = self._create_recognizer()
+
+        # 根据 assistant 配置决定使用哪种识别模式
+        asr_mode = self.current_cfg.get("asr_mode", "streaming")
+        if asr_mode == "sense_voice_en":
+            # 使用 SenseVoice 英文模式
+            sense_result = self._create_sense_voice_recognizer(language="en")
+            if sense_result and sense_result[0] is not None:
+                self.offline_recognizer, self.vad_config = sense_result
+                self._use_offline_asr = True
+                print("[配置] 贾维斯使用 SenseVoice 英文识别模式 (English only)")
+            else:
+                self._use_offline_asr = False
+                print("[配置] SenseVoice 不可用，使用流式识别模式（热词增强）")
+        elif asr_mode == "sense_voice":
+            # 使用 SenseVoice 自动语言检测
+            sense_result = self._create_sense_voice_recognizer(language="auto")
+            if sense_result and sense_result[0] is not None:
+                self.offline_recognizer, self.vad_config = sense_result
+                self._use_offline_asr = True
+                print("[配置] 使用 SenseVoice 多语言识别模式")
+            else:
+                self._use_offline_asr = False
+                print("[配置] SenseVoice 不可用，使用流式识别模式（热词增强）")
+        elif asr_mode == "offline":
+            # 尝试创建 Qwen3-ASR 离线识别器
+            offline_result = self._create_offline_recognizer()
+            if offline_result and offline_result[0] is not None:
+                self.offline_recognizer, self.vad_config, _ = offline_result
+                self._use_offline_asr = True
+                print("[配置] 使用 Qwen3-ASR 离线识别模式")
+            else:
+                self._use_offline_asr = False
+                print("[配置] Qwen3-ASR 不可用，使用流式识别模式（热词增强）")
+        else:
+            self._use_offline_asr = False
+            print("[配置] 使用流式识别模式（热词增强）")
+
+        self._check_microphone()
+
+        # ── 声纹验证初始化 ──────────────────────────────────────
+        self._speaker_extractor = None
+        self._speaker_manager = None
+        self._speaker_enabled = False
+        self._init_speaker_verification()
+
+        # ── VAD 配置初始化（用于待机时轻量级语音检测）───────────
+        self._init_vad_config()
+
+        # OpenClaw bridge 会在切换 assistant 时动态创建
+        self.openclaw = None
+        self._init_openclaw()
+
+        print("语音助手初始化完成！")
+        print(
+            f"已加载 {len(all_assistants)} 个 assistant: {[a['name'] for a in all_assistants]}"
+        )
+        print(f"唤醒词: {self._get_keywords()}")
+        print("正在检测 OpenClaw 连接...")
+        print("提示: 说出任意唤醒词即可唤醒对应的 assistant，支持连续对话")
+
+    def _init_speaker_verification(self):
+        """初始化声纹验证系统"""
+        print("[声纹] 声纹验证已临时禁用，任何人都可唤醒")
+        return
+        if not _check_speaker_model():
+            print("[声纹] 声纹模型不存在，跳过声纹验证")
+            print(f"[声纹] 如需启用请下载模型: {_SPEAKER_MODEL_PATH}")
+            return
+
+        speakers = _load_speakers()
+
+        if not speakers:
+            print("[声纹] 未检测到已注册的声纹样本")
+            print("[声纹] 声纹验证已启用（强制模式）")
+            print("[声纹] 请使用 control_center 应用注册声纹")
+            print("[声纹] 在未注册声纹前，语音助手将拒绝唤醒")
+            self._speaker_enabled = True
+            self._speaker_extractor = None
+            self._speaker_manager = None
+            self._speaker_embeddings = {}
+            self._verified_speaker_name = None
+            return
+
+        print(f"[声纹] 发现 {len(speakers)} 个已注册声纹，初始化验证系统...")
+
+        self._speaker_extractor = _create_speaker_extractor()
+        if self._speaker_extractor is None:
+            print("[声纹] 提取器初始化失败，禁用声纹验证")
+            return
+
+        dim = self._speaker_extractor.dim
+        self._speaker_manager = _create_speaker_manager(dim)
+        self._speaker_embeddings = {}
+        self._verified_speaker_name = None
+
+        import soundfile as sf
+        loaded_count = 0
+        for speaker_info in speakers:
+            wav_file = os.path.join(_SPEAKER_DIR, speaker_info.get('wav_file', ''))
+            if not os.path.exists(wav_file):
+                print(f"[声纹] 警告: 音频文件不存在: {wav_file}")
+                continue
+
+            try:
+                name = speaker_info.get('name', f"user_{speaker_info.get('timestamp', 0)}")
+                emb_list = None
+
+                if 'embedding' in speaker_info and speaker_info['embedding']:
+                    emb_list = speaker_info['embedding']
+                    print(f"[声纹调试] 从JSON加载嵌入: {name}, 前5值: {emb_list[:5]}")
+                else:
+                    samples, sr = sf.read(wav_file, dtype='float32')
+                    if len(samples.shape) > 1:
+                        samples = samples.mean(axis=1)
+                    print(f"[声纹调试] 加载声纹文件: {wav_file}, 样本长度: {len(samples)}")
+                    embedding = _extract_embedding(self._speaker_extractor, samples.tolist(), sr)
+                    if embedding is not None:
+                        emb_list = embedding.tolist()
+                        speaker_info['embedding'] = emb_list
+                        _save_speakers(speakers)
+                        print(f"[声纹] 已提取并保存嵌入: {name}")
+
+                if emb_list is not None:
+                    success = self._speaker_manager.add(name, emb_list)
+                    if success:
+                        self._speaker_embeddings[name] = np.array(emb_list)
+                        loaded_count += 1
+                        print(f"[声纹] 已加载: {name}")
+                        print(f"[声纹调试] 当前已注册: {self._speaker_manager.all_speakers}")
+                    else:
+                        print(f"[声纹] 加载失败: {name}")
+            except Exception as e:
+                print(f"[声纹] 处理文件失败 {wav_file}: {e}")
+
+        if loaded_count > 0:
+            self._speaker_enabled = True
+            print(f"[声纹] 验证系统已启用（{loaded_count} 个声纹已加载）")
+            print(f"[声纹] 唤醒时将验证说话人身份")
+        else:
+            print("[声纹] 没有成功加载任何声纹，禁用验证")
+
+    def _init_vad_config(self):
+        """初始化 VAD 配置（用于待机时轻量级语音检测）"""
+        vad_model = os.path.expanduser(self.args.vad_model)
+        if not os.path.exists(vad_model):
+            print("[VAD] VAD 模型不存在: {}，待机时将不使用 VAD 预检测".format(vad_model))
+            self.vad_config = None
+            return
+
+        try:
+            self.vad_config = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=vad_model,
+                    threshold=0.05,
+                    min_silence_duration=0.3,
+                    min_speech_duration=0.1,
+                    max_speech_duration=30,
+                    window_size=512,
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                provider=self.args.provider,
+            )
+            print("[VAD] VAD 配置创建成功（待机预检测模式）")
+        except Exception as e:
+            print("[VAD] provider={} 不可用，回退到 cpu: {}".format(self.args.provider, e))
+            try:
+                self.vad_config = sherpa_onnx.VadModelConfig(
+                    silero_vad=sherpa_onnx.SileroVadModelConfig(
+                        model=vad_model,
+                        threshold=0.05,
+                        min_silence_duration=0.3,
+                        min_speech_duration=0.1,
+                        max_speech_duration=30,
+                        window_size=512,
+                    ),
+                    sample_rate=16000,
+                    num_threads=1,
+                    provider="cpu",
+                )
+                print("[VAD] VAD 配置创建成功（cpu fallback）")
+            except Exception as e2:
+                print("[VAD] VAD 配置创建失败: {}".format(e2))
+                self.vad_config = None
+
+    def _verify_speaker_on_wake(self, samples, sample_rate=16000):
+        """唤醒时验证声纹
+        
+        Returns:
+            bool: 验证是否通过
+        """
+        if not self._speaker_enabled:
+            return True  # 未启用时默认通过
+        
+        # 检查是否有注册声纹
+        speakers = _load_speakers()
+        if not speakers:
+            print("\n[声纹] ⚠️ 拒绝唤醒: 未检测到已注册声纹")
+            print("[声纹] 请先使用 control_center 应用注册声纹")
+            print("[声纹] 注册完成后请重启语音助手")
+            return False
+        
+        if self._speaker_extractor is None or self._speaker_manager is None:
+            print("[声纹] 验证系统未就绪，拒绝唤醒")
+            return False
+        
+        # 检查音频样本是否有效
+        if not samples or len(samples) == 0:
+            print("[声纹] 警告: 音频样本为空，跳过验证")
+            return True  # 空样本时允许唤醒，避免阻塞
+        
+        # 样本过短时允许唤醒（暂不强制验证，唤醒词本身已提供基本安全）
+        min_samples = int(sample_rate * 0.1)  # 0.1秒最低要求（约1600采样点）
+        if len(samples) < min_samples:
+            print(f"[声纹] 警告: 音频样本过短 ({len(samples)} samples, 需要{min_samples})，跳过验证")
+            return True
+        
+        is_verified, speaker_name, score = _verify_speaker(
+            self._speaker_extractor, self._speaker_manager, samples, sample_rate
+        )
+
+        if is_verified:
+            print(f"[声纹] 验证通过: {speaker_name} (score: {score:.3f})")
+            self._verified_speaker_name = speaker_name
+            self._update_speaker_progressive(samples, sample_rate)
+            return True
+        else:
+            print(f"[声纹] 验证失败: 未识别到已注册声纹 (score: {score:.3f})")
+            print("[声纹] 请使用已注册声纹的用户唤醒，或使用 control_center 注册新声纹")
+            return False
+
+    def _update_speaker_progressive(self, samples, sample_rate=16000):
+        """用最新对话音频渐进更新已验证用户的声纹嵌入
+
+        取前5秒音频，静音过滤后提取嵌入，与旧嵌入各50%平均融合，
+        然后持久化到文件并更新内存中的manager。
+        """
+        if not self._speaker_enabled or self._verified_speaker_name is None:
+            return
+
+        if self._speaker_extractor is None or self._speaker_manager is None:
+            return
+
+        import soundfile as sf
+        import librosa
+
+        max_samples = int(sample_rate * 5)
+        if len(samples) > max_samples:
+            samples = samples[-max_samples:]
+
+        try:
+            trimmed, _ = librosa.effects.trim(samples, top_db=20)
+        except Exception:
+            trimmed = samples
+
+        if len(trimmed) < sample_rate * 0.5:
+            print(f"[声纹] 渐进更新跳过: 静音过滤后音频太短 ({len(trimmed)} samples)")
+            return
+
+        embedding = _extract_embedding(self._speaker_extractor, trimmed, sample_rate)
+        if embedding is None:
+            print("[声纹] 渐进更新跳过: 嵌入提取失败")
+            return
+
+        name = self._verified_speaker_name
+        old_emb = self._speaker_embeddings.get(name)
+        if old_emb is not None:
+            new_emb = 0.5 * old_emb + 0.5 * embedding
+        else:
+            new_emb = embedding
+
+        new_emb_list = new_emb.tolist()
+        self._speaker_embeddings[name] = new_emb
+
+        self._speaker_manager.remove(name)
+        success = self._speaker_manager.add(name, new_emb_list)
+        if success:
+            print(f"[声纹] 渐进更新成功: {name}")
+        else:
+            print(f"[声纹] 渐进更新失败: manager更新失败")
+
+        speakers = _load_speakers()
+        for sp in speakers:
+            if sp.get('name') == name:
+                sp['embedding'] = new_emb_list
+                wav_file = os.path.join(_SPEAKER_DIR, sp.get('wav_file', ''))
+                if wav_file:
+                    sf.write(wav_file, trimmed, sample_rate)
+                    print(f"[声纹] 已更新音频文件: {wav_file}")
+                break
+        _save_speakers(speakers)
+
+    def _verify_current_speaker(self) -> bool:
+        """连续对话模式中验证当前说话人是否为已注册用户
+
+        Returns:
+            bool: 验证是否通过
+        """
+        if not self._speaker_enabled:
+            return True
+
+        if self._speaker_extractor is None or self._speaker_manager is None:
+            return True  # 验证系统未就绪时允许通过，避免阻塞对话
+
+        # 合并缓冲音频
+        audio_samples = []
+        for buf in self._conv_audio_buffer:
+            audio_samples.extend(buf)
+
+        if len(audio_samples) < self._conv_buffer_max_samples // 2:
+            return True  # 音频不足，跳过验证
+
+        is_verified, name, score = _verify_speaker(
+            self._speaker_extractor,
+            self._speaker_manager,
+            audio_samples,
+            self.sample_rate
+        )
+
+        if is_verified:
+            print("[声纹] 连续对话验证通过: {} (score: {:.3f})".format(name, score))
+            if self._verified_speaker_name is None:
+                self._verified_speaker_name = name
+            elif self._verified_speaker_name != name:
+                self._verified_speaker_name = name
+                print("[声纹] 警告: 检测到说话人变更，更新验证用户")
+            return True
+        else:
+            print("[声纹] 连续对话验证失败: 陌生人声音已忽略 (score: {:.3f})".format(score))
+            self._conv_audio_buffer.clear()
+            return False
+
+    def _switch_assistant(self, assistant_id: str):
+        """切换到指定的 assistant"""
+        if assistant_id not in self.all_assistants:
+            print(f"[错误] 未知的 assistant: {assistant_id}")
+            return False
+
+        # 切换到新的 assistant
+        instance = self.assistant_manager.switch_to(assistant_id)
+        if not instance:
+            return False
+
+        self.current_cfg = self.all_assistants[assistant_id]
+        _apply_assistant_config(self.current_cfg)
+
+        # 根据 assistant 配置决定使用哪种识别模式
+        asr_mode = self.current_cfg.get("asr_mode", "streaming")
+        if asr_mode == "sense_voice_en":
+            if (
+                hasattr(self, "offline_recognizer")
+                and self.offline_recognizer is not None
+            ):
+                self._use_offline_asr = True
+                print(f"[配置] {self.current_cfg['name']} 使用 SenseVoice 英文模式")
+            else:
+                sense_result = self._create_sense_voice_recognizer(language="en")
+                if sense_result and sense_result[0] is not None:
+                    self.offline_recognizer, self.vad_config = sense_result
+                    self._use_offline_asr = True
+                    print(
+                        f"[配置] {self.current_cfg['name']} 使用 SenseVoice 英文模式 (English only)"
+                    )
+                else:
+                    self._use_offline_asr = False
+                    print(
+                        f"[配置] {self.current_cfg['name']} SenseVoice 不可用，使用流式识别"
+                    )
+        elif asr_mode == "sense_voice":
+            if (
+                hasattr(self, "offline_recognizer")
+                and self.offline_recognizer is not None
+            ):
+                self._use_offline_asr = True
+                print(f"[配置] {self.current_cfg['name']} 使用 SenseVoice 多语言模式")
+            else:
+                sense_result = self._create_sense_voice_recognizer(language="auto")
+                if sense_result and sense_result[0] is not None:
+                    self.offline_recognizer, self.vad_config = sense_result
+                    self._use_offline_asr = True
+                    print(
+                        f"[配置] {self.current_cfg['name']} 使用 SenseVoice 多语言模式"
+                    )
+                else:
+                    self._use_offline_asr = False
+                    print(
+                        f"[配置] {self.current_cfg['name']} SenseVoice 不可用，使用流式识别"
+                    )
+        elif asr_mode == "offline":
+            if (
+                hasattr(self, "offline_recognizer")
+                and self.offline_recognizer is not None
+            ):
+                self._use_offline_asr = True
+                print(f"[配置] {self.current_cfg['name']} 使用 Qwen3-ASR 离线识别模式")
+            else:
+                offline_result = self._create_offline_recognizer()
+                if offline_result and offline_result[0] is not None:
+                    self.offline_recognizer, self.vad_config, _ = offline_result
+                    self._use_offline_asr = True
+                    print(
+                        f"[配置] {self.current_cfg['name']} 使用 Qwen3-ASR 离线识别模式"
+                    )
+                else:
+                    self._use_offline_asr = False
+                    print(
+                        f"[配置] {self.current_cfg['name']} Qwen3-ASR 不可用，使用流式识别"
+                    )
+        else:
+            self._use_offline_asr = False
+            print(f"[配置] {self.current_cfg['name']} 使用流式识别模式")
+
+        # 更新当前使用的组件
+        self.jarvis = instance.feedback
+        self.visual = instance.visual
+        self.tts = instance.tts
+        set_tts(self.tts)
+
+        print(f"[切换] 已切换到: {self.current_cfg['name']} ({assistant_id})")
+        return True
+
+    def _init_openclaw(self):
+        """初始化 OpenClaw bridge"""
+        assistant_id = self.current_cfg["id"]
+        if self.openclaw:
+            # 如果有旧的，先发送停止
+            self.openclaw.send_stop_command()
+        self.openclaw = get_bridge(
+            agent_id=assistant_id.replace("-", "_"), namespace="main"
+        )
+        self.openclaw.precheck_async()
+
+    def _detect_assistant_from_keyword(self, keyword_result: str) -> str:
+        """从唤醒词检测结果识别是哪个 assistant"""
+        if not keyword_result:
+            return self.current_cfg["id"]
+
+        # 在 keyword_mapping 中查找
+        for keyword_text, assistant_id in self.keyword_mapping.items():
+            if keyword_text in keyword_result or keyword_result in keyword_text:
+                return assistant_id
+
+        # 如果没找到，返回当前 assistant
+        return self.current_cfg["id"]
+
+    def _check_microphone(self):
+        """检查麦克风设备"""
+        devices = sd.query_devices()
+        if len(devices) == 0:
+            print("未找到麦克风设备")
+            sys.exit(0)
+
+        print("可用设备:")
+        for i, device in enumerate(devices):
+            name = (
+                device.get("name", f"设备 {i}")
+                if hasattr(device, "get")
+                else f"设备 {i}"
+            )
+            print(f"  {i}: {name}")
+
+        default_idx = sd.default.device[0]
+        if default_idx is not None and default_idx < len(devices):
+            dev = devices[default_idx]
+            name = (
+                dev.get("name", f"设备 {default_idx}")
+                if hasattr(dev, "get")
+                else f"设备 {default_idx}"
+            )
+            print(f"使用默认设备: {name}")
+
+    def _create_keyword_spotter(self):
+        """创建关键词检测器"""
+        try:
+            spotter = sherpa_onnx.KeywordSpotter(
+                tokens=self.args.kws_tokens,
+                encoder=self.args.kws_encoder,
+                decoder=self.args.kws_decoder,
+                joiner=self.args.kws_joiner,
+                num_threads=1,
+                keywords_file=self.args.keywords_file,
+                keywords_score=self.args.keywords_score,
+                keywords_threshold=self.args.keywords_threshold,
+                max_active_paths=8,
+                num_trailing_blanks=2,
+                provider=self.args.provider,
+            )
+            print(f"[KWS] 使用 provider: {self.args.provider}")
+            return spotter
+        except Exception as e:
+            print(f"[KWS] provider={self.args.provider} 不可用，回退到 cpu: {e}")
+            return sherpa_onnx.KeywordSpotter(
+                tokens=self.args.kws_tokens,
+                encoder=self.args.kws_encoder,
+                decoder=self.args.kws_decoder,
+                joiner=self.args.kws_joiner,
+                num_threads=1,
+                keywords_file=self.args.keywords_file,
+                keywords_score=self.args.keywords_score,
+                keywords_threshold=self.args.keywords_threshold,
+                max_active_paths=8,
+                num_trailing_blanks=2,
+                provider="cpu",
+            )
+
+    def _create_recognizer(self):
+        """创建语音识别器"""
+        hotwords_file = os.path.expanduser(self.args.hotwords_file)
+        use_hotwords = os.path.exists(hotwords_file)
+        if use_hotwords:
+            print(f"[ASR] 加载热词文件: {hotwords_file}")
+        else:
+            print(f"[ASR] 热词文件不存在: {hotwords_file}，不启用热词")
+
+        return sherpa_onnx.OnlineRecognizer.from_transducer(
+            tokens=self.args.asr_tokens,
+            encoder=self.args.asr_encoder,
+            decoder=self.args.asr_decoder,
+            joiner=self.args.asr_joiner,
+            num_threads=1,
+            sample_rate=self.sample_rate,
+            feature_dim=80,
+            decoding_method="modified_beam_search" if use_hotwords else "greedy_search",
+            hotwords_file=hotwords_file if use_hotwords else "",
+            hotwords_score=self.args.hotwords_score,
+            modeling_unit="cjkchar+bpe",
+            bpe_vocab=self.args.asr_tokens,
+            provider=self.args.provider,
+        )
+
+    def _create_sense_voice_recognizer(self, language="auto"):
+        """创建 SenseVoice 离线识别器和 VAD 配置
+
+        Args:
+            language: 语言参数，auto/zh/en/ko/ja/yue
+        """
+        sense_voice_model = os.path.expanduser(self.args.sense_voice_model)
+        sense_voice_tokens = os.path.expanduser(self.args.sense_voice_tokens)
+        vad_model = os.path.expanduser(self.args.vad_model)
+
+        if not os.path.exists(sense_voice_model):
+            print(f"[警告] SenseVoice 模型不存在: {sense_voice_model}")
+            return None, None
+
+        print(f"[SenseVoice] 初始化离线识别器 (language={language})...")
+        print(f"  model: {sense_voice_model}")
+        print(f"  tokens: {sense_voice_tokens}")
+        print(f"  use_itn: {self.args.sense_voice_use_itn}")
+
+        try:
+            recognizer = (
+                sherpa_onnx.offline_recognizer.OfflineRecognizer.from_sense_voice(
+                    model=sense_voice_model,
+                    tokens=sense_voice_tokens,
+                    num_threads=2,
+                    use_itn=bool(self.args.sense_voice_use_itn),
+                    language=language,
+                )
+            )
+            print("[SenseVoice] 离线识别器创建成功")
+        except Exception as e:
+            print(f"[SenseVoice] 创建离线识别器失败: {e}")
+            return None, None
+
+        if not os.path.exists(vad_model):
+            print(f"[警告] VAD 模型不存在: {vad_model}")
+            print("[警告] 无法使用 SenseVoice")
+            return recognizer, None
+
+        print(f"[VAD] 初始化 VAD...")
+        try:
+            vad_config = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=vad_model,
+                    threshold=0.05,
+                    min_silence_duration=0.3,
+                    min_speech_duration=0.1,
+                    max_speech_duration=30,
+                    window_size=512,
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                provider=self.args.provider,
+            )
+            print("[VAD] VAD 配置创建成功")
+        except Exception as e:
+            print(f"[VAD] provider={self.args.provider} 不可用，回退到 cpu: {e}")
+            vad_config = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=vad_model,
+                    threshold=0.05,
+                    min_silence_duration=0.3,
+                    min_speech_duration=0.1,
+                    max_speech_duration=30,
+                    window_size=512,
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                provider="cpu",
+            )
+
+        return recognizer, vad_config
+
+    def _create_offline_recognizer(self):
+        """创建 Qwen3-ASR 离线识别器和 VAD 配置"""
+        qwen3_conv_frontend = os.path.expanduser(self.args.qwen3_conv_frontend)
+        qwen3_encoder = os.path.expanduser(self.args.qwen3_encoder)
+        qwen3_decoder = os.path.expanduser(self.args.qwen3_decoder)
+        qwen3_tokenizer = os.path.expanduser(self.args.qwen3_tokenizer)
+        vad_model = os.path.expanduser(self.args.vad_model)
+
+        if not os.path.exists(qwen3_encoder):
+            print(f"[警告] Qwen3-ASR 模型不存在: {qwen3_encoder}")
+            print("[警告] 使用流式识别器替代")
+            return None, None, None
+
+        print(f"[Qwen3-ASR] 初始化离线识别器...")
+        print(f"  conv_frontend: {qwen3_conv_frontend}")
+        print(f"  encoder: {qwen3_encoder}")
+        print(f"  decoder: {qwen3_decoder}")
+        print(f"  tokenizer: {qwen3_tokenizer}")
+
+        try:
+            recognizer = (
+                sherpa_onnx.offline_recognizer.OfflineRecognizer.from_qwen3_asr(
+                    conv_frontend=qwen3_conv_frontend,
+                    encoder=qwen3_encoder,
+                    decoder=qwen3_decoder,
+                    tokenizer=qwen3_tokenizer,
+                    num_threads=2,
+                )
+            )
+            print("[Qwen3-ASR] 离线识别器创建成功")
+        except Exception as e:
+            print(f"[Qwen3-ASR] 创建离线识别器失败: {e}")
+            return None, None, None
+
+        if not os.path.exists(vad_model):
+            print(f"[警告] VAD 模型不存在: {vad_model}")
+            print("[警告] 无法使用 Qwen3-ASR")
+            return None, None, None
+
+        print(f"[VAD] 初始化 VAD...")
+        try:
+            vad_config = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=vad_model,
+                    threshold=0.05,
+                    min_silence_duration=0.3,
+                    min_speech_duration=0.1,
+                    max_speech_duration=30,
+                    window_size=512,
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                provider=self.args.provider,
+            )
+            print("[VAD] VAD 配置创建成功")
+        except Exception as e:
+            print(f"[VAD] provider={self.args.provider} 不可用，回退到 cpu: {e}")
+            vad_config = sherpa_onnx.VadModelConfig(
+                silero_vad=sherpa_onnx.SileroVadModelConfig(
+                    model=vad_model,
+                    threshold=0.05,
+                    min_silence_duration=0.3,
+                    min_speech_duration=0.1,
+                    max_speech_duration=30,
+                    window_size=512,
+                ),
+                sample_rate=16000,
+                num_threads=1,
+                provider="cpu",
+            )
+
+        return recognizer, vad_config, None
+
+    def _process_recognition_result(self, recognition_result):
+        """处理识别结果，返回是否继续循环"""
+        if not recognition_result:
+            return True
+
+        _recog = recognition_result.strip()
+        _is_exit = _recog in EXIT_KEYWORDS or any(
+            kw in _recog for kw in INSTANT_EXIT_FUZZY
+        )
+        if _is_exit:
+            print(f"收到退出指令: {recognition_result.strip()}")
+            self._interrupt_openclaw()
+            self.jarvis.on_exit()
+            self.visual.clear_texts()
+            self.visual.hide_effects()
+            if not _is_instant_exit(_recog):
+                play_prebuilt_voice("exit", _random_exit_line())
+                while is_tts_playing():
+                    time.sleep(0.05)
+            self._clear_queue()
+            self.is_awake = False
+            self.continuous_mode = False
+            self._vad_stream = None
+            self._audio_buffer = []
+            self._speech_started = False
+            print("\n已退出监听，等待唤醒词...")
+            return False
+
+        self.visual.show_user_text(recognition_result)
+        if not self._ignore_next_result:
+            threading.Thread(
+                target=self._on_recognized,
+                args=(recognition_result,),
+                daemon=True,
+            ).start()
+        else:
+            self._ignore_next_result = False
+            print("[打断] 已忽略识别结果")
+        return True
+
+    def _get_keywords(self):
+        """获取关键词列表"""
+        keywords = []
+        if os.path.exists(self.args.keywords_file):
+            with open(self.args.keywords_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and "@" in line:
+                        keyword = line.split("@")[-1].strip()
+                        keywords.append(keyword)
+        return keywords
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        """音频回调函数"""
+        if status:
+            print(status)
+        # 始终入队音频，保证处理期间（含TTS播报）也能检测唤醒词打断
+        if self.audio_queue.qsize() < 100:
+            self.audio_queue.put(indata.copy())
+
+    def _clear_queue(self):
+        """清空音频队列"""
+        try:
+            while True:
+                self.audio_queue.get_nowait()
+        except queue.Empty:
+            pass
+
+    def _process_audio(self):
+        """主音频处理循环 - 支持 Qwen3-ASR + VAD 模式"""
+
+        recognition_stream = None
+        recognition_result = ""
+        keyword_stream = self.keyword_spotter.create_stream()
+        audio_stream = None
+        vad_stream = None
+        audio_buffer = []
+        speech_started = False
+        speech_start_time = 0
+
+        def start_audio_stream():
+            nonlocal audio_stream
+            if audio_stream is None:
+                audio_stream = sd.InputStream(
+                    channels=1,
+                    dtype="float32",
+                    samplerate=self.sample_rate,
+                    callback=self._audio_callback,
+                )
+                audio_stream.start()
+
+        def stop_audio_stream():
+            nonlocal audio_stream
+            if audio_stream is not None:
+                try:
+                    audio_stream.stop()
+                    audio_stream.close()
+                except Exception:
+                    pass
+                finally:
+                    audio_stream = None
+
+        def reset_audio_stream():
+            nonlocal audio_stream
+            try:
+                if audio_stream is not None:
+                    audio_stream.stop()
+                    audio_stream.close()
+            except Exception:
+                pass
+            audio_stream = None
+
+        def _create_vad_stream():
+            nonlocal vad_stream
+            if self.vad_config:
+                try:
+                    vad_stream = sherpa_onnx.VoiceActivityDetector(
+                        config=self.vad_config,
+                        buffer_size_in_seconds=60,
+                    )
+                    return True
+                except Exception as e:
+                    print("[VAD] 创建失败: {}".format(e))
+                    return False
+            return False
+
+        def _do_recognize(audio_samples):
+            """使用 SenseVoice 离线识别器识别音频片段"""
+            if not self._use_offline_asr or not self.offline_recognizer:
+                return None
+
+            try:
+                stream = self.offline_recognizer.create_stream()
+                if hasattr(audio_samples, "tolist"):
+                    samples_list = audio_samples.tolist()
+                else:
+                    samples_list = list(audio_samples)
+                stream.accept_waveform(16000, samples_list)
+                self.offline_recognizer.decode_stream(stream)
+                return stream.result.text
+            except Exception as e:
+                print(f"[离线识别] 识别失败: {e}")
+                return None
+
+        start_audio_stream()
+        print("开始监听...")
+        print("提示: 说出唤醒词后可进入连续对话模式")
+
+        # 创建 VAD 流（用于待机时轻量级语音检测）
+        vad_stream = None
+        if self.vad_config:
+            if _create_vad_stream():
+                print("[VAD] VAD 流已创建（待机预检测模式）")
+            else:
+                print("[VAD] VAD 流创建失败，待机时将不使用预检测")
+
+        while not self.stop_event.is_set():
+            try:
+                # 检查是否需要重置 keyword_stream（由 exit_standby 触发）
+                if self._keyword_stream_reset_event.is_set():
+                    self._keyword_stream_reset_event.clear()
+                    print(
+                        "[重置] 检测到退出信号，正在重置 keyword_stream 和 audio_stream..."
+                    )
+                    stop_audio_stream()
+                    time.sleep(0.05)
+                    self._clear_queue()
+                    keyword_stream = self.keyword_spotter.create_stream()
+                    start_audio_stream()
+                    time.sleep(0.05)
+                    self._clear_queue()
+                    print("[重置] 已完成，继续等待唤醒词...")
+                    continue
+
+                # 处理中（OpenClaw请求→TTS播报完毕），只检测唤醒词以支持打断
+                if self._is_processing:
+                    try:
+                        audio_data = self.audio_queue.get(timeout=0.5)
+                    except queue.Empty:
+                        continue
+
+                    samples = audio_data.reshape(-1)
+                    keyword_stream.accept_waveform(self.sample_rate, samples)
+
+                    while self.keyword_spotter.is_ready(keyword_stream):
+                        self.keyword_spotter.decode_stream(keyword_stream)
+                        kw_result = self.keyword_spotter.get_result(keyword_stream)
+                        if kw_result:
+                            detected_id = self._detect_assistant_from_keyword(kw_result)
+                            if detected_id != self.current_cfg["id"]:
+                                continue
+                            print(f"\n[打断] 检测到唤醒词: {kw_result}")
+                            # 打断整个处理流程：停止TTS + 中断OpenClaw
+                            stop_tts()
+                            self._interrupt_openclaw()
+                            # 保持唤醒状态，允许直接继续说话
+                            self.is_awake = True
+                            self.continuous_mode = True
+                            # 重置识别器，准备接收新指令
+                            recognition_stream = self.recognizer.create_stream()
+                            recognition_result = ""
+                            self.keyword_spotter.reset_stream(keyword_stream)
+                            keyword_stream = self.keyword_spotter.create_stream()
+                            print("\n请说出指令...")
+                            break
+
+                    self._clear_queue()
+                    continue
+
+                if audio_stream is None:
+                    start_audio_stream()
+
+                try:
+                    audio_data = self.audio_queue.get(timeout=0.5)
+                except queue.Empty:
+                    if not self.is_awake and time.time() - self.last_activity_time > 30:
+                        print("[健康检查] 音频流超过30秒无数据，正在重建...")
+                        stop_audio_stream()
+                        time.sleep(0.1)
+                        self._clear_queue()
+                        keyword_stream = self.keyword_spotter.create_stream()
+                        start_audio_stream()
+                        time.sleep(0.1)
+                        self._clear_queue()
+                        self.last_activity_time = time.time()
+                    continue
+
+                samples = audio_data.reshape(-1)
+                self.last_activity_time = time.time()
+
+                if not self.is_awake:
+                    # 持续缓冲音频用于声纹验证
+                    self._wake_audio_buffer.append(samples.tolist())
+                    total_len = sum(len(b) for b in self._wake_audio_buffer)
+                    while total_len > self._wake_buffer_max_samples:
+                        removed = self._wake_audio_buffer.pop(0)
+                        total_len -= len(removed)
+
+                    # 维护 VAD 前后缓存（最近 2 秒）
+                    self._vad_buffer.append(samples.tolist())
+                    vad_total = sum(len(b) for b in self._vad_buffer)
+                    while vad_total > self._vad_buffer_max_samples:
+                        self._vad_buffer.pop(0)
+                        vad_total = sum(len(b) for b in self._vad_buffer)
+
+                    # VAD 检测：有语音时才继续处理，抑制非人声（如电脑播放的人声/TTS）
+                    vad_has_speech = False
+                    if vad_stream is not None:
+                        vad_stream.accept_waveform(samples)
+                        if vad_stream.is_speech_detected():
+                            vad_has_speech = True
+
+                    # KWS 实时检测
+                    keyword_stream.accept_waveform(self.sample_rate, samples)
+
+                    while self.keyword_spotter.is_ready(keyword_stream):
+                        self.keyword_spotter.decode_stream(keyword_stream)
+                        result = self.keyword_spotter.get_result(keyword_stream)
+                        if result:
+                            if _dnd_mode:
+                                keyword_stream = self.keyword_spotter.create_stream()
+                                continue
+                            if result.strip() in EXIT_KEYWORDS:
+                                print(f"\n检测到退出指令: {result}")
+                                stop_audio_stream()
+                                self._clear_queue()
+                                play_prebuilt_voice("exit", "Standing by.")
+                                while is_tts_playing():
+                                    time.sleep(0.05)
+                                time.sleep(0.1)
+                                self._clear_queue()
+                                keyword_stream = self.keyword_spotter.create_stream()
+                                start_audio_stream()
+                                time.sleep(0.05)
+                                self._clear_queue()
+                                continue
+
+                            # VAD 前置过滤：KWS 检测到候选唤醒词时，用 VAD 确认是否有真实语音
+                            if vad_stream is not None and not vad_has_speech:
+                                self.keyword_spotter.reset_stream(keyword_stream)
+                                keyword_stream = self.keyword_spotter.create_stream()
+                                continue
+
+                            print(f"\n检测到唤醒词: {result}")
+
+                            # ── 声纹验证 ──────────────────────────────────────
+                            if self._speaker_enabled:
+                                # 从缓冲区取出最近 3 秒音频用于验证
+                                wake_samples = []
+                                for buf in self._wake_audio_buffer:
+                                    wake_samples.extend(buf)
+                                if len(wake_samples) > self._wake_buffer_max_samples:
+                                    wake_samples = wake_samples[-self._wake_buffer_max_samples:]
+                                print(f"[声纹] 唤醒词检测成功，准备验证声纹 (样本长度: {len(wake_samples)})")
+                                is_verified = self._verify_speaker_on_wake(wake_samples, self.sample_rate)
+                                if not is_verified:
+                                    print("[声纹] 唤醒被拒绝: 未通过声纹验证")
+                                    # 异步发送通知，避免 2 秒 connect 超时阻塞主循环
+                                    threading.Thread(target=_notify_speaker_rejected, daemon=True).start()
+                                    self._wake_audio_buffer.clear()
+                                    self.keyword_spotter.reset_stream(keyword_stream)
+                                    print("[声纹] 继续监听...")
+                                    continue
+                                self._wake_audio_buffer.clear()
+                                self._speaker_verified = True  # 标记唤醒者已通过声纹验证
+
+                            # 识别是哪个 assistant 的唤醒词，并切换
+                            detected_assistant_id = self._detect_assistant_from_keyword(
+                                result
+                            )
+                            if detected_assistant_id != self.current_cfg["id"]:
+                                print(
+                                    f"[切换] 检测到 {self.keyword_mapping.get(result, detected_assistant_id)} 的唤醒词，正在切换..."
+                                )
+                                self._switch_assistant(detected_assistant_id)
+                                self._init_openclaw()
+
+                            self._ignore_next_result = True
+                            self._suppress_recognition_until_tts_done = True
+
+                            if self.is_awake and self._is_openclaw_busy:
+                                self._interrupt_openclaw()
+                            elif self.is_awake:
+                                pass
+
+                            print("已进入连续对话模式，可以连续说出指令...")
+                            print('说"退出连续对话模式"可返回唤醒模式')
+
+                            self.is_awake = True
+                            self.continuous_mode = True
+                            self.last_voice_time = time.time()
+
+                            stop_audio_stream()
+                            self._clear_queue()
+                            recognition_result = ""
+                            recognition_stream = self.recognizer.create_stream()
+                            self.recognizer.reset(recognition_stream)
+                            keyword_stream = self.keyword_spotter.create_stream()
+
+                            if self._use_offline_asr:
+                                vad_stream = None
+                                _create_vad_stream()
+                                audio_buffer = []
+                                speech_started = False
+
+                            self.visual.show_wake_effect()
+                            self._suppress_recognition_until_tts_done = True
+                            self._tts_start_time = time.time()
+                            tts_thread = threading.Thread(
+                                target=play_prebuilt_voice,
+                                args=("wake", _random_wake_line()),
+                                daemon=True,
+                            )
+                            tts_thread.start()
+                            tts_thread.join()
+
+                            self._suppress_recognition_until_tts_done = False
+                            self._ignore_next_result = False
+                            self._last_wake_time = (
+                                time.time()
+                            )  # 记录唤醒时间，唤醒后保护期内跳过退出检测
+
+                            for _ in range(20):
+                                self._clear_queue()
+                            recognition_result = ""
+                            start_audio_stream()
+                            time.sleep(0.05)
+                            for _ in range(20):
+                                self._clear_queue()
+                            continue
+                    if not self.is_awake:
+                        continue
+
+                else:
+                    # 已唤醒且不在处理中，正常处理语音识别
+                    if recognition_stream is None:
+                        recognition_stream = self.recognizer.create_stream()
+
+                    # 持续缓冲音频用于声纹渐进更新
+                    self._conv_audio_buffer.append(samples.tolist())
+                    conv_total = sum(len(b) for b in self._conv_audio_buffer)
+                    while conv_total > self._conv_buffer_max_samples:
+                        removed = self._conv_audio_buffer.pop(0)
+                        conv_total -= len(removed)
+
+                    recognition_stream.accept_waveform(self.sample_rate, samples)
+
+                    while self.recognizer.is_ready(recognition_stream):
+                        self.recognizer.decode_stream(recognition_stream)
+
+                    result = self.recognizer.get_result(recognition_stream)
+                    if result and result != recognition_result:
+                        recognition_result = result
+                        self.last_voice_time = time.time()
+                        if not self._suppress_recognition_until_tts_done:
+                            print(f"\r✓ 识别: {result}", end="", flush=True)
+                        self.visual.show_user_text(result)
+
+                    _early_recog = (
+                        recognition_result.strip() if recognition_result else ""
+                    )
+                    # 打断后 2 秒内、唤醒后 2 秒内跳过退出检测，避免残留音频误触发
+                    _recent_interrupt = (time.time() - self._last_interrupt_time) < 2.0
+                    _recent_wake = (time.time() - self._last_wake_time) < 2.0
+                    _early_exit = (
+                        _early_recog
+                        and not _recent_interrupt
+                        and not _recent_wake
+                        and (
+                            _early_recog in EXIT_KEYWORDS
+                            or any(kw in _early_recog for kw in INSTANT_EXIT_FUZZY)
+                        )
+                    )
+                    if _early_exit:
+                        _is_instant = _is_instant_exit(_early_recog)
+                        if _is_instant:
+                            print(f"\n收到退出指令（立即执行）: {_early_recog}")
+                        else:
+                            print(f"\n收到退出指令（延时1s执行）: {_early_recog}")
+                            time.sleep(1.0)
+                        self.exit_standby(instant=_is_instant)
+                        recognition_result = ""
+                        recognition_stream = self.recognizer.create_stream()
+                        stop_audio_stream()
+                        self._clear_queue()
+                        start_audio_stream()
+                        keyword_stream = self.keyword_spotter.create_stream()
+                        continue
+
+                    current_time = time.time()
+                    silence_duration = current_time - self.last_voice_time
+                    idle_duration = current_time - self.last_activity_time
+
+                    if self.continuous_mode and silence_duration > self.idle_timeout:
+                        print(
+                            f"\n连续对话超时（{self.idle_timeout}秒无活动），自动退出"
+                        )
+                        self.exit_standby()
+                        recognition_result = ""
+                        self.keyword_spotter.reset_stream(keyword_stream)
+                        keyword_stream = self.keyword_spotter.create_stream()
+                        continue
+
+                    if self.recognizer.is_endpoint(recognition_stream) or (
+                        recognition_result and silence_duration > 1.5
+                    ):
+                        if recognition_result:
+                            should_suppress = self._suppress_recognition_until_tts_done
+
+                            if should_suppress:
+                                print("[打断] TTS播放中/等待稳定，忽略识别结果")
+                                recognition_result = ""
+                                recognition_stream = self.recognizer.create_stream()
+                                start_audio_stream()
+                                continue
+
+                            print("\n识别结果:", recognition_result)
+
+                            stop_audio_stream()
+                            self._clear_queue()
+
+                            _recog = recognition_result.strip()
+                            # 打断后 2 秒内、唤醒后 2 秒内跳过退出检测，避免残留音频误触发
+                            _recent_interrupt = (
+                                time.time() - self._last_interrupt_time
+                            ) < 2.0
+                            _recent_wake = (time.time() - self._last_wake_time) < 2.0
+                            _is_exit = (
+                                not _recent_interrupt
+                                and not _recent_wake
+                                and (
+                                    _recog in EXIT_KEYWORDS
+                                    or any(kw in _recog for kw in INSTANT_EXIT_FUZZY)
+                                )
+                            )
+                            if _is_exit:
+                                print(f"收到退出指令: {recognition_result.strip()}")
+                                self._interrupt_openclaw()
+                                stop_audio_stream()
+                                self._clear_queue()
+                                self.jarvis.on_exit()
+                                self.visual.clear_texts()
+                                self.visual.hide_effects()
+                                if not _is_instant_exit(_recog):
+                                    play_prebuilt_voice("exit", _random_exit_line())
+                                    while is_tts_playing():
+                                        time.sleep(0.05)
+                                self._clear_queue()
+                                self.is_awake = False
+                                self.continuous_mode = False
+                                recognition_result = ""
+                                print("\n已退出监听，等待唤醒词...")
+                                start_audio_stream()
+                                time.sleep(0.05)
+                                self._clear_queue()
+                                keyword_stream = self.keyword_spotter.create_stream()
+                                continue
+
+                            # 检测重启关键词
+                            _is_restart = _recog in RESTART_KEYWORDS
+                            if _is_restart:
+                                print(f"收到重启指令: {recognition_result.strip()}")
+                                self._restart_assistant()
+                                recognition_result = ""
+                                continue
+
+                            self.visual.show_user_text(recognition_result)
+                            if not self._ignore_next_result:
+                                threading.Thread(
+                                    target=self._on_recognized,
+                                    args=(recognition_result,),
+                                    daemon=True,
+                                ).start()
+                            else:
+                                self._ignore_next_result = False
+                                print("[打断] 已忽略识别结果")
+
+                            command_lower = recognition_result.lower()
+                            exit_continuous = any(
+                                kw in command_lower
+                                for kw in [
+                                    "退出连续对话",
+                                    "退出连续模式",
+                                    "退出对话模式",
+                                ]
+                            )
+
+                            self._clear_queue()
+                            start_audio_stream()
+
+                            if self.continuous_mode and not exit_continuous:
+                                recognition_result = ""
+                                recognition_stream = self.recognizer.create_stream()
+                                print("\n请继续说出指令...")
+                            else:
+                                if not self._is_openclaw_busy:
+                                    self.visual.hide_effects()
+                                self.visual.clear_texts()
+                                self.is_awake = False
+                                self.continuous_mode = False
+                                recognition_result = ""
+                                print("\n请说出唤醒词来激活...")
+                                keyword_stream = self.keyword_spotter.create_stream()
+                        else:
+                            if self.continuous_mode:
+                                recognition_stream = self.recognizer.create_stream()
+                            else:
+                                if not self._is_openclaw_busy:
+                                    self.visual.hide_effects()
+                                self.visual.clear_texts()
+                                self.is_awake = False
+                                print("\n请说出唤醒词来激活...")
+                                keyword_stream = self.keyword_spotter.create_stream()
+
+            except queue.Empty:
+                continue
+            except KeyboardInterrupt:
+                break
+            except Exception as e:
+                print(f"错误: {e}")
+                import traceback
+
+                traceback.print_exc()
+                print("[恢复] 正在尝试重建音频流...")
+                reset_audio_stream()
+                self._clear_queue()
+                keyword_stream = self.keyword_spotter.create_stream()
+                recognition_stream = self.recognizer.create_stream()
+                recognition_result = ""
+                speech_started = False
+                time.sleep(1)
+                try:
+                    start_audio_stream()
+                    print("[恢复] 音频流已重建，继续监听...")
+                    continue
+                except Exception as ne:
+                    print(f"[恢复] 音频流重建失败: {ne}")
+                    print("[恢复] 将尝试在下一循环重建...")
+                    time.sleep(2)
+                    continue
+
+        stop_audio_stream()
+
+    def _interrupt_openclaw(self):
+        """执行打断操作：发送 /stop、取消当前请求、停止 TTS"""
+        print("\n[打断] 检测到唤醒词，执行打断...")
+        # 发送 /stop 命令（异步）
+        self.openclaw.send_stop_command()
+        # 取消当前请求（同步标记）
+        self.openclaw.cancel_current_request()
+        # 设置停止标志，用于阻塞等待循环
+        self._stop_openclaw_request.set()
+        # 立即重置状态，确保可以重新唤醒
+        self._is_openclaw_busy = False
+        self._is_processing = False
+        self.continuous_mode = False
+        if hasattr(self, "_waiting_active"):
+            self._waiting_active.clear()
+        # 停止 TTS 播放
+        stop_tts()
+        # 记录打断时间，用于防止后续误触发退出检测
+        self._last_interrupt_time = time.time()
+        print("[打断] 已发出中断信号，状态已重置")
+
+    def _interrupt_openclaw_silent(self):
+        """静默中断：仅取消请求和重置状态，不发送 /stop 命令
+        用于 exit_standby 等已经明确要退出的场景，避免重复发送 /stop
+        """
+        self.openclaw.cancel_current_request()
+        self._stop_openclaw_request.set()
+        self._is_openclaw_busy = False
+        self._is_processing = False
+        self.continuous_mode = False
+        if hasattr(self, "_waiting_active"):
+            self._waiting_active.clear()
+        stop_tts()
+        # 同样记录打断时间，防止误触发退出检测
+        self._last_interrupt_time = time.time()
+
+    def _on_recognized(self, text: str):
+        """识别结果 → 发送给 OpenClaw → 整体合成播报回复"""
+        print(f"\n[→ OpenClaw] {text}")
+
+        # 在发送给 OpenClaw 之前的一瞬间，还原特效大小
+        self.visual.reset_speaking_scale()
+
+        print("◈ 正在思考...", end="", flush=True)
+
+        self._is_processing = True  # 标记全流程：指令发出→OpenClaw回复→TTS播报完毕
+        self._is_openclaw_busy = True
+        self._stop_openclaw_request.clear()
+        self._openclaw_request_active.set()
+
+        try:
+            import threading
+            import queue
+
+            result_queue = queue.Queue()
+
+            def _openclaw_request():
+                self._waiting_active = threading.Event()
+                self._waiting_active.set()
+
+                def _waiting_sound_loop():
+                    while self._waiting_active.is_set():
+                        self.jarvis.play_sound("waiting")
+                        for _ in range(10):
+                            if not self._waiting_active.is_set():
+                                return
+                            time.sleep(0.3)
+
+                waiting_thread = threading.Thread(
+                    target=_waiting_sound_loop, daemon=True
+                )
+                waiting_thread.start()
+
+                received_chunks = []
+                stop_requested = threading.Event()
+
+                def _on_stream_start():
+                    if self._stop_openclaw_request.is_set():
+                        stop_requested.set()
+                        return
+                    self._waiting_active.clear()
+                    time.sleep(0.05)
+                    print("\n[← OpenClaw] ", end="", flush=True)
+
+                def _on_stream_chunk(chunk):
+                    if self._stop_openclaw_request.is_set():
+                        stop_requested.set()
+                        return
+                    received_chunks.append(chunk)
+                    full_text = "".join(received_chunks)
+                    print(chunk, end="", flush=True)
+                    self.visual.show_ai_text(full_text)
+
+                def _on_stream_end():
+                    if not stop_requested.is_set():
+                        self._waiting_active.clear()
+
+                try:
+                    reply = self.openclaw.send_and_wait_stream(
+                        text,
+                        on_chunk=_on_stream_chunk,
+                        on_start=_on_stream_start,
+                        on_end=_on_stream_end,
+                    )
+                    self._waiting_active.clear()
+                    waiting_thread.join(timeout=0.5)
+                    result_queue.put(("success", reply))
+                except Exception as e:
+                    self._waiting_active.clear()
+                    result_queue.put(("error", str(e)))
+                finally:
+                    self._is_openclaw_busy = False
+                    self._openclaw_request_active.clear()
+
+            request_thread = threading.Thread(target=_openclaw_request, daemon=True)
+            request_thread.start()
+
+            while True:
+                try:
+                    status, data = result_queue.get(timeout=0.5)
+                    break
+                except queue.Empty:
+                    if self._stop_openclaw_request.is_set():
+                        self.openclaw.send_stop_command()
+                        self.openclaw.cancel_current_request()
+                        print("\n[打断] OpenClaw 请求已中断")
+                        return
+
+            if status == "success":
+                reply = data
+                if reply:
+                    print()
+                    # 整体合成播放
+                    cleaned = _clean_for_tts(reply)
+                    if cleaned:
+                        from tts import _tts_playing
+
+                        _tts_playing.set()
+                        try:
+                            result = self.tts.synthesize_to_array(cleaned)
+                            if result and not self._stop_openclaw_request.is_set():
+                                import sounddevice as sd
+
+                                audio_data, sample_rate = result
+                                sd.play(audio_data * 1.5, samplerate=sample_rate)
+                                sd.wait()
+                        finally:
+                            _tts_playing.clear()
+
+                        # TTS播报结束，检查是否被中断
+                        if self._stop_openclaw_request.is_set():
+                            print("\n[打断] TTS播报被中断，跳过收尾音效")
+                            return
+
+                    print("◈ 继续说吧，我在听着...", flush=True)
+                    self.jarvis.play_sound("continue")
+                    return
+                else:
+                    print("\n[← OpenClaw] (无回复)")
+                    self.jarvis.on_error("无回复")
+            else:
+                print(f"[OpenClaw] 异常: {data}")
+                self.jarvis.on_error(data)
+        finally:
+            self.last_voice_time = time.time()
+            self._is_processing = False
+            self._is_openclaw_busy = False
+
+    def run(self):
+        """运行语音助手"""
+        self.jarvis.system_ready()
+        try:
+            self._process_audio()
+        except KeyboardInterrupt:
+            print("\n收到中断信号，正在退出...")
+            self.stop_event.set()
+        finally:
+            self.stop()
+
+    def stop(self):
+        """停止语音助手"""
+        self.stop_event.set()
+        print("语音助手已关闭。")
+
+    def exit_standby(self, instant: bool = False):
+        """执行退下操作：从连续对话模式回到待机模式"""
+        # 已经处于待机状态，跳过重复退出（防止 TTS 回声反复触发）
+        if not self.is_awake and not self.continuous_mode:
+            print("[exit_standby] 已在待机状态，跳过")
+            return
+        print("\n[收到退下信号]")
+        # 使用静默中断，避免重复发送 /stop 命令
+        self._interrupt_openclaw_silent()
+        if hasattr(self, "_waiting_active"):
+            self._waiting_active.clear()
+        self.jarvis.on_exit()
+        self.visual.clear_texts()
+        self.visual.hide_effects()
+        self.is_awake = False
+        self.continuous_mode = False
+        self._verified_speaker_name = None
+        self._conv_audio_buffer.clear()
+        play_prebuilt_voice("exit", _random_exit_line())
+        while is_tts_playing():
+            time.sleep(0.05)
+        self._clear_queue()
+        # 通知主循环重置 keyword_stream 和 audio_stream
+        self._keyword_stream_reset_event.set()
+        # 清除停止标志，确保不影响后续唤醒
+        self._stop_openclaw_request.clear()
+        print("\n已退出监听，等待唤醒词...")
+
+    def _restart_assistant(self):
+        """重启语音助手：执行 start.sh 或 start.bat 脚本"""
+        print("\n[重启] 检测到重启指令，正在重启语音助手...")
+
+        self._interrupt_openclaw_silent()
+        self.is_awake = False
+        self.continuous_mode = False
+        self._verified_speaker_name = None
+        self._conv_audio_buffer.clear()
+        self._clear_queue()
+        self.stop_event.set()
+
+        import subprocess
+        import platform
+        import os
+        from pathlib import Path
+
+        project_dir = Path(__file__).parent.parent
+        is_windows = platform.system() == "Windows"
+
+        if is_windows:
+            script_path = project_dir / "scripts" / "start.bat"
+        else:
+            script_path = project_dir / "scripts" / "start.sh"
+
+        if not script_path.exists():
+            print(f"[重启] 错误: 找不到启动脚本 {script_path}")
+            return
+
+        print(f"[重启] 执行脚本: {script_path}")
+
+        try:
+            if is_windows:
+                subprocess.Popen(
+                    ["cmd", "/c", "start", "/b", str(script_path)],
+                    cwd=str(project_dir),
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+                    | subprocess.DETACHED_PROCESS,
+                )
+            else:
+                subprocess.Popen(
+                    ["bash", str(script_path)],
+                    cwd=str(project_dir),
+                    start_new_session=True,
+                )
+            print("[重启] 重启进程已启动，当前实例退出。")
+            time.sleep(0.3)
+            os._exit(0)
+        except Exception as e:
+            print(f"[重启] 执行重启脚本失败: {e}")
+
+
+def assert_file_exists(filename):
+    """检查文件是否存在"""
+    filename = os.path.expanduser(filename)
+    assert Path(filename).is_file(), (
+        f"{filename} 不存在！\n"
+        "请参考 https://k2-fsa.github.io/sherpa/onnx/pretrained_models/index.html 下载模型"
+    )
+
+
+def get_args():
+    """解析命令行参数"""
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        description="语音助手 - 基于 sherpa-onnx 的语音唤醒 + 识别",
+    )
+
+    # 关键词检测模型参数
+    parser.add_argument(
+        "--kws-tokens",
+        type=str,
+        default="models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/tokens.txt",
+    )
+    parser.add_argument(
+        "--kws-encoder",
+        type=str,
+        default="models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/encoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    )
+    parser.add_argument(
+        "--kws-decoder",
+        type=str,
+        default="models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/decoder-epoch-12-avg-2-chunk-16-left-64.onnx",
+    )
+    parser.add_argument(
+        "--kws-joiner",
+        type=str,
+        default="models/sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01/joiner-epoch-12-avg-2-chunk-16-left-64.onnx",
+    )
+    parser.add_argument("--keywords-file", type=str, default="keywords/lin-meimei.txt")
+    parser.add_argument("--keywords-score", type=float, default=0.08)
+    parser.add_argument("--keywords-threshold", type=float, default=0.08)
+
+    # 语音识别模型参数
+    parser.add_argument(
+        "--asr-tokens",
+        type=str,
+        default="models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/tokens.txt",
+    )
+    parser.add_argument(
+        "--asr-encoder",
+        type=str,
+        default="models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/encoder-epoch-99-avg-1.onnx",
+    )
+    parser.add_argument(
+        "--asr-decoder",
+        type=str,
+        default="models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/decoder-epoch-99-avg-1.onnx",
+    )
+    parser.add_argument(
+        "--asr-joiner",
+        type=str,
+        default="models/sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20/joiner-epoch-99-avg-1.onnx",
+    )
+
+    # SenseVoice 模型参数（离线识别）
+    _project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _sense_voice_model_dir = os.path.join(
+        _project_dir,
+        "models",
+        "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+    )
+    parser.add_argument(
+        "--sense-voice-model",
+        type=str,
+        default=os.path.join(_sense_voice_model_dir, "model.int8.onnx"),
+    )
+    parser.add_argument(
+        "--sense-voice-tokens",
+        type=str,
+        default=os.path.join(_sense_voice_model_dir, "tokens.txt"),
+    )
+    parser.add_argument(
+        "--sense-voice-use-itn",
+        type=int,
+        default=1,
+        help="是否启用反向文本规范化（标点符号）",
+    )
+    parser.add_argument(
+        "--sense-voice-language",
+        type=str,
+        default="auto",
+        help="语言：auto, zh, en, ko, ja, yue",
+    )
+
+    # Qwen3-ASR 模型参数（离线识别）
+    _qwen3_model_dir = os.path.join(
+        _project_dir, "models", "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+    )
+    parser.add_argument(
+        "--qwen3-conv-frontend",
+        type=str,
+        default=os.path.join(_qwen3_model_dir, "conv_frontend.onnx"),
+    )
+    parser.add_argument(
+        "--qwen3-encoder",
+        type=str,
+        default=os.path.join(_qwen3_model_dir, "encoder.int8.onnx"),
+    )
+    parser.add_argument(
+        "--qwen3-decoder",
+        type=str,
+        default=os.path.join(_qwen3_model_dir, "decoder.int8.onnx"),
+    )
+    parser.add_argument(
+        "--qwen3-tokenizer",
+        type=str,
+        default=os.path.join(_qwen3_model_dir, "tokenizer"),
+    )
+    parser.add_argument(
+        "--vad-model",
+        type=str,
+        default=os.path.join(_project_dir, "models", "silero_vad.onnx"),
+    )
+
+    parser.add_argument(
+        "--hotwords-file", type=str, default=os.path.join(_project_dir, "hotwords.txt")
+    )
+    parser.add_argument("--hotwords-score", type=float, default=1.5)
+
+    parser.add_argument("--provider", type=str, default=_detect_best_provider())
+
+    return parser.parse_args()
+
+
+def main():
+    global _assistant_instance
+
+    _enforce_single_instance()
+
+    args = get_args()
+
+    # 加载所有 assistant 配置
+    default_cfg, all_assistants = _load_all_assistant_configs()
+    print(f"[配置] 激活 assistant: {default_cfg['name']} ({default_cfg['id']})")
+
+    # 使用 global.txt 作为唤醒词文件（由 start.sh 脚本合并生成）
+    args.keywords_file = os.path.join(_PROJECT_DIR, "keywords", "global.txt")
+
+    # 构建 keyword_to_assistant_id 映射（从所有 assistant 配置中读取）
+    keyword_mapping = {}
+    for assistant in all_assistants:
+        assistant_id = assistant["id"]
+        keywords_file = assistant.get("keywords_file")
+        if keywords_file:
+            full_path = os.path.join(_PROJECT_DIR, keywords_file)
+            if os.path.exists(full_path):
+                with open(full_path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if "@" in line:
+                            keyword_text = line.split("@")[-1].strip()
+                            keyword_mapping[keyword_text] = assistant_id
+                print(f"[配置] 加载 {assistant['name']} ({assistant_id}) 的唤醒词映射")
+
+    print(f"[配置] 使用唤醒词文件: {args.keywords_file}")
+    print(f"[配置] 唤醒词映射: {keyword_mapping}")
+
+    for f in [
+        args.kws_tokens,
+        args.kws_encoder,
+        args.kws_decoder,
+        args.kws_joiner,
+        args.keywords_file,
+        args.asr_tokens,
+        args.asr_encoder,
+        args.asr_decoder,
+        args.asr_joiner,
+    ]:
+        assert_file_exists(f)
+
+    assistant = VoiceAssistant(args, default_cfg, all_assistants, keyword_mapping)
+    _assistant_instance = assistant
+
+    api_thread = threading.Thread(target=_start_api_server, daemon=True)
+    api_thread.start()
+    print(f"API server started on port {API_PORT}")
+
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+
+    try:
+        assistant.run()
+    finally:
+        if os.path.exists(PID_FILE):
+            os.remove(PID_FILE)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n程序被用户中断")
+    except Exception as e:
+        print(f"发生错误: {e}")

@@ -1,0 +1,128 @@
+#!/bin/bash
+# Jarvis Voice Assistant Manager
+
+PROJECT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PID_FILE="$PROJECT_DIR/.jarvis.pid"
+LOG_FILE="/tmp/jarvis-voice.log"
+VENV_PYTHON="$PROJECT_DIR/venv/bin/python"
+
+kill_jarvis() {
+    if [ -f "$PID_FILE" ]; then
+        local pid=$(cat "$PID_FILE")
+        kill -9 "$pid" 2>/dev/null
+        rm -f "$PID_FILE"
+    fi
+    pkill -9 -f "src/main.py" 2>/dev/null
+    lsof -ti:18790 2>/dev/null | xargs kill -9 2>/dev/null
+    sleep 2
+}
+
+start_jarvis() {
+    if pgrep -f "src/main.py" > /dev/null 2>&1; then
+        echo "Jarvis is already running"
+        return 1
+    fi
+
+    echo "Starting Jarvis..."
+    kill_jarvis
+
+    cd "$PROJECT_DIR"
+    source .env 2>/dev/null
+    nohup "$VENV_PYTHON" -u src/main.py --provider coreml > "$LOG_FILE" 2>&1 &
+    local pid=$!
+    echo "$pid" > "$PID_FILE"
+
+    sleep 5
+    if pgrep -f "src/main.py" > /dev/null 2>&1; then
+        echo "Jarvis started (PID: $pid)"
+        echo "Say '贾维斯' to wake up"
+        echo "Logs: tail -f $LOG_FILE"
+    else
+        echo "Failed to start Jarvis. Check logs:"
+        tail -20 "$LOG_FILE"
+        return 1
+    fi
+}
+
+stop_jarvis() {
+    echo "Stopping Jarvis..."
+    kill_jarvis
+    if pgrep -f "src/main.py" > /dev/null 2>&1; then
+        echo "Failed to stop. Try: pkill -9 -f src/main.py"
+        return 1
+    else
+        echo "Jarvis stopped"
+    fi
+}
+
+status_jarvis() {
+    if pgrep -f "src/main.py" > /dev/null 2>&1; then
+        local pid=$(pgrep -f "src/main.py" | head -1)
+        echo "Jarvis is running (PID: $pid)"
+        echo ""
+        echo "Recent logs:"
+        tail -10 "$LOG_FILE"
+    else
+        echo "Jarvis is not running"
+    fi
+}
+
+restart_jarvis() {
+    stop_jarvis
+    sleep 1
+    start_jarvis
+}
+
+enable_autostart() {
+    local plist="$HOME/Library/LaunchAgents/com.jarvis.voice-assistant.plist"
+    if [ -f "$plist" ]; then
+        launchctl unload "$plist" 2>/dev/null
+        launchctl load "$plist"
+        echo "Jarvis auto-restart enabled"
+        echo "Will start on login and restart if crashed"
+    else
+        echo "LaunchAgent not found at $plist"
+        return 1
+    fi
+}
+
+disable_autostart() {
+    local plist="$HOME/Library/LaunchAgents/com.jarvis.voice-assistant.plist"
+    if [ -f "$plist" ]; then
+        launchctl unload "$plist" 2>/dev/null
+        echo "Jarvis auto-restart disabled"
+    fi
+}
+
+case "${1:-}" in
+    start)
+        start_jarvis
+        ;;
+    stop)
+        stop_jarvis
+        ;;
+    restart)
+        restart_jarvis
+        ;;
+    status)
+        status_jarvis
+        ;;
+    enable)
+        enable_autostart
+        ;;
+    disable)
+        disable_autostart
+        ;;
+    *)
+        echo "Usage: $0 {start|stop|restart|status|enable|disable}"
+        echo ""
+        echo "Commands:"
+        echo "  start   - Start Jarvis voice assistant"
+        echo "  stop    - Stop Jarvis voice assistant"
+        echo "  restart - Restart Jarvis voice assistant"
+        echo "  status  - Check if Jarvis is running"
+        echo "  enable  - Enable auto-start on login + auto-restart"
+        echo "  disable - Disable auto-start"
+        exit 1
+        ;;
+esac
